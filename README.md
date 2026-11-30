@@ -30,7 +30,7 @@
 | 托盘常驻 | 托盘图标显示状态（绿色=提醒开启，灰色=已暂停），右键菜单可开关、测试、打开配置、重载、查看日志 |
 | 开机自启 | 写入 HKCU 的 `Run` 项，托盘菜单一键切换，不需要管理员权限 |
 | 年度数据更新 | 每年 12/30 起自动联网补齐下一年放假安排（成功即时生效、失败只提示一次）；也可托盘菜单手动更新，或关掉自动更新后完全离线手动生成 |
-| 容错 | 配置文件写坏自动备份为 `.broken` 并回落默认配置；资源管理器重启后图标自动重挂；单实例保护，不会开两个 |
+| 容错 | 配置文件写坏自动备份为 `.broken` 并回落默认配置；资源管理器重启后图标自动重挂；单实例保护，不会开两个；未捕获异常写入 `logs/crash.log` 留痕 |
 
 ## 快速开始
 
@@ -68,10 +68,11 @@ alarm/
   dataupdate.py   年度数据更新（需要时从 PyPI 取最新 chinesecalendar 数据）
   paths.py        目录解析（exe 目录优先，不可写则回落 %APPDATA%）
   logging_setup.py 滚动日志
+  guard.py        崩溃/未捕获异常留痕（crash.log）
 data/holidays.json  内置节假日数据（随包发布，可直接替换）
 tools/gen_holidays.py  由 chinesecalendar 生成/更新 holidays.json
 tools/build.py         PyInstaller 打包脚本
-tests/                 单元测试（56 个用例）
+tests/                 单元测试（61 个用例）
 main.py                入口（含命令行子命令与单实例）
 ```
 
@@ -218,13 +219,42 @@ python tools/build.py --console  # 保留控制台窗口，便于看报错
 | 配置 | `<home>/config.json` |
 | 状态 | `<home>/state.json`（记录每天已触发的提醒，保留 14 天） |
 | 日志 | `<home>/logs/workday_alarm.log`（1MB 滚动，保留 3 份） |
+| 崩溃日志 | `<home>/logs/crash.log`（未捕获异常、Tk 回调异常、原生崩溃栈；只追加，平时基本为空） |
 | 内置数据 | `data/holidays.json`（随包发布；手动/自动更新后会在 `<home>/data/holidays.json` 生成一份补充数据） |
 
 `<home>` 默认是 exe 所在目录；若该目录不可写（例如放在 `C:\Program Files`），自动回落到 `%APPDATA%\WorkdayAlarm`。可用环境变量 `WORKDAY_ALARM_HOME` 强制指定。
 
+## 让它一直运行（防止悄悄退出）
+
+「开机自启」注册表项只在**登录的那一刻**启动一次。如果进程中途被结束（关机/注销时被系统强制结束、任务管理器结束进程、崩溃等），它不会自己回来，可能一直停到你下次登录。典型场景：点了关机 → 某个程序（如微信）弹窗阻止关机 → 关机取消，但系统在关闭会话时已经把不阻拦关机的后台程序终止了。
+
+推荐用一个每 5 分钟检查一次的计划任务兜底（已在运行时会因单实例保护立即退出，不会重复弹窗）：
+
+```powershell
+$exe = "C:\Users\<你>\WorkdayAlarm\WorkdayAlarm.exe"
+$action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory (Split-Path $exe)
+$tLogon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERNAME"
+$tLoop  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
+            -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERNAME" -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+              -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+Register-ScheduledTask -TaskName "WorkdayAlarm" -Action $action -Trigger $tLogon,$tLoop `
+  -Principal $principal -Settings $settings -Force
+```
+
+删除兜底任务：`Unregister-ScheduledTask -TaskName "WorkdayAlarm" -Confirm:$false`。
+
+发现没在运行时，按这个顺序处理：右键托盘看图标在不在 → 任务管理器里有没有 `WorkdayAlarm.exe` → 双击桌面/开始菜单里的「工作日提醒」快捷方式（或直接双击 exe）→ 上面这个计划任务会在 5 分钟内自动拉起。
+
+同时程序自带崩溃留痕：任何未捕获异常都会写进 `logs/crash.log`，`logs/workday_alarm.log` 末尾也会有一条 CRITICAL 记录，便于判断是「被系统强杀」（日志直接断掉、无退出记录）还是「自己崩了」（有异常栈）。
+
 ## 常见问题
 
-**Q：为什么今天没提醒？**
+**Q：托盘图标不见了，是不是程序没在运行？**
+看任务管理器有没有 `WorkdayAlarm.exe`；没有就双击桌面快捷方式或 exe 重新启动。想彻底避免长时间停摆，按「让它一直运行」一节加一个 5 分钟检查的计划任务。
+
+**Q：明明工作日却没弹提醒？**
 先看托盘菜单首行的今日判定；若显示节假日/周末，说明判定正确。再确认：全局「启用提醒」是否打开、该条 `enabled` 是否为 `true`、时间是否已过且超出补偿窗口（日志里会写“已错过 N 分钟（补偿窗口 30 分钟）”）。
 
 **Q：系统通知看不到？**
@@ -248,7 +278,7 @@ Windows 设置 → 系统 → 通知，确认「通知」开启、且未处于�
 python -m unittest discover -s tests -v
 ```
 
-覆盖节假日/补班判定、缓存与年度兜底、配置校验与保存往返、调度触发规则（每天一次、补偿窗口、跨国庆长假的下一次提醒）、年度数据来源优先级、年度数据更新的解析与合并等 56 个用例。
+覆盖节假日/补班判定、缓存与年度兜底、配置校验与保存往返、调度触发规则（每天一次、补偿窗口、跨国庆长假的下一次提醒）、年度数据来源优先级、年度数据更新的解析与合并、崩溃兜底钩子等 61 个用例。
 
 ## 隐私
 

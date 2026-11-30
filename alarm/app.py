@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from tkinter import Tk
 
-from . import APP_TITLE, __version__, autostart as autostart_mod, dataupdate
+from . import APP_TITLE, __version__, autostart as autostart_mod, dataupdate, guard
 from .config import MODE_POPUP, AppConfig, load_config, save_config, write_sample_config
 from .logging_setup import setup_logging
 from .notifier import PopupManager, play_sound
@@ -117,10 +117,12 @@ class AlarmApp:
             log_path(),
         )
         log.info("节假日数据覆盖年份：%s", self._calendar.coverage() or "仅使用兜底规则")
+        guard.install_crash_handlers(log_dir() / "crash.log")
 
         self._root = Tk()
         self._root.withdraw()
         self._root.title(APP_TITLE)
+        guard.install_tk_excepthook(self._root)
         self._popups = PopupManager(self._root)
 
         self._sync_autostart()
@@ -140,6 +142,8 @@ class AlarmApp:
             self._root.mainloop()
         except KeyboardInterrupt:  # pragma: no cover - 控制台调试
             log.info("收到 Ctrl+C，准备退出")
+        except Exception as exc:  # 未捕获异常：先留痕再走正常收尾，避免日志直接断掉
+            log.exception("主循环异常退出：%s", exc)
         finally:
             self._shutdown()
         return 0
